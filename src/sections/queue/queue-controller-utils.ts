@@ -40,12 +40,20 @@ export function handleListAction(ctrl: QueueController, action: QueueListAction)
   }
   const realIndex = resolveQueueItemIndex(action.payload.displayIndex, ctrl.showOnlyMatches, ctrl.shownIndices);
   if (ctrl.selectMode) {
-    ctrl.selectedIndices = updateSelection(ctrl.selectedIndices, realIndex, !ctrl.selectedIndices.has(realIndex));
+    if (action.type === 'item-click') {
+      ctrl.selectedIndices = updateSelection(ctrl.selectedIndices, realIndex, !ctrl.selectedIndices.has(realIndex));
+      ctrl.requestUpdate();
+    }
+    return;
+  }
+  // Right-click (or press and hold) opens the song's menu; a plain click plays
+  // it now, keeping the rest of the queue.
+  if (action.type === 'item-menu') {
+    ctrl.playMenuItemIndex = realIndex;
     ctrl.requestUpdate();
     return;
   }
-  ctrl.playMenuItemIndex = ctrl.playMenuItemIndex === realIndex ? null : realIndex;
-  ctrl.requestUpdate();
+  void playItem(ctrl, realIndex, { enqueue: 'play' });
 }
 
 export async function handlePlayMenuAction(ctrl: QueueController, action: PlayMenuAction): Promise<void> {
@@ -54,6 +62,10 @@ export async function handlePlayMenuAction(ctrl: QueueController, action: PlayMe
   }
   const itemIndex = ctrl.playMenuItemIndex;
   ctrl.playMenuItemIndex = null;
+  await playItem(ctrl, itemIndex, action);
+}
+
+async function playItem(ctrl: QueueController, itemIndex: number, action: PlayMenuAction): Promise<void> {
   await handleItemPlayAction(ctrl, itemIndex, action);
   if (shouldSwitchToPlayerSection(action)) {
     ctrl.dispatchEvent(customEvent(MEDIA_ITEM_SELECTED));

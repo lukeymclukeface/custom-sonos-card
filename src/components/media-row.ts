@@ -9,6 +9,7 @@ import { renderFavoritesItem } from '../utils/media-browse-utils';
 import './playing-bars';
 import './icon-button';
 import { customEvent } from '../utils/utils';
+import { scrollIntoViewWithinList } from '../utils/scroll-utils';
 
 class MediaRow extends LitElement {
   @property({ attribute: false }) store!: Store;
@@ -26,6 +27,8 @@ class MediaRow extends LitElement {
   @property({ type: Boolean }) favoriteLoading = false;
   @property({ type: Boolean }) isInLibrary: boolean | null = null;
   @property({ type: Boolean }) libraryLoading = false;
+  /** Album art as tall as the row, with more room between it and the title. */
+  @property({ type: Boolean }) largeThumbnail = false;
 
   render() {
     const { itemBackgroundColor, itemTextColor, selectedItemBackgroundColor, selectedItemTextColor } = this.store?.config?.queue ?? {};
@@ -35,7 +38,7 @@ class MediaRow extends LitElement {
     const cssVars =
       (bgColor ? `--secondary-background-color: ${bgColor};` : '') +
       (textColor ? `--secondary-text-color: ${textColor};` : '') +
-      (listItemHeight ? `height: ${listItemHeight}rem;` : '');
+      (listItemHeight ? `--sonos-row-height: ${listItemHeight}rem;` : '');
     const hasBadges = this.showFavoriteBadge || this.showLibraryBadge || this.isFavorite !== null || this.isInLibrary !== null;
     const showClickableHeart = this.isFavorite !== null;
     const showClickableLibrary = this.isInLibrary !== null;
@@ -44,7 +47,7 @@ class MediaRow extends LitElement {
         ?hasMeta=${this.playing || hasBadges}
         ?selected=${this.selected}
         ?activated=${this.selected}
-        class="button ${this.searchHighlight ? 'search-highlight' : ''}"
+        class="button ${this.searchHighlight ? 'search-highlight' : ''} ${this.largeThumbnail ? 'large-thumbnail' : ''}"
         style="${cssVars}"
       >
         <div class="row">
@@ -133,7 +136,7 @@ class MediaRow extends LitElement {
     const selectedChanged = changedProperties.has('selected') && this.selected;
     const highlightChanged = changedProperties.has('searchHighlight') && this.searchHighlight;
     if (selectedChanged || highlightChanged) {
-      this.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      scrollIntoViewWithinList(this);
     }
   }
 
@@ -150,8 +153,26 @@ class MediaRow extends LitElement {
         .button {
           margin: 0.3rem;
           border-radius: 0.3rem;
-          height: 1.8rem;
+          height: var(--sonos-row-height, 1.8rem);
           padding-inline: 0.1rem;
+        }
+
+        /* The art fills the row's height, flush with its left edge and rounded like it. */
+        .button.large-thumbnail {
+          padding-inline-start: 0;
+        }
+
+        .large-thumbnail .thumbnail {
+          width: var(--sonos-row-height, 1.8rem);
+          height: var(--sonos-row-height, 1.8rem);
+          flex-shrink: 0;
+          border-radius: 0.3rem;
+          background-size: cover;
+          background-position: center;
+        }
+
+        .large-thumbnail .title {
+          padding: 0 0.75rem;
         }
 
         .button.search-highlight {

@@ -5,6 +5,7 @@ import type { MediaPlayerItem, OperationProgress } from '../../types';
 import { MASS_QUEUE_NOT_INSTALLED } from '../../types';
 import type { QueueFetchResult, QueueHost } from './queue.types';
 import { clearSelection } from '../../utils/selection-utils';
+import { scrollIntoViewWithinList } from '../../utils/scroll-utils';
 import {
   fetchQueueData,
   getDisplayItems,
@@ -59,8 +60,10 @@ export class QueueController implements ReactiveController {
   async scrollToCurrentlyPlaying(): Promise<void> {
     await (this.host as ReactiveControllerHost).updateComplete;
     await new Promise((resolve) => requestAnimationFrame(resolve));
-    const row = this.host.shadowRoot?.querySelectorAll('sonos-media-row')[this.selectedQueueIndex];
-    row?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const row = this.host.shadowRoot?.querySelectorAll<HTMLElement>('sonos-media-row')[this.selectedQueueIndex];
+    if (row) {
+      scrollIntoViewWithinList(row);
+    }
   }
 
   async fetchQueue(forceRefresh = false): Promise<void> {
