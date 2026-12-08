@@ -56,6 +56,7 @@ export class QueueMass extends LitElement {
             .selectedIndex=${ctrl.selectedQueueIndex}
             .searchHighlightIndex=${ctrl.searchHighlightIndex}
             .selectMode=${ctrl.selectMode}
+            .hasItemMenu=${true}
             .store=${this.store}
             .displayItems=${ctrl.displayItems}
             .shownIndices=${shownIndices}
