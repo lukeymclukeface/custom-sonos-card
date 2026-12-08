@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Test and build this fork of the Sonos Card, then load it into Home
+Assistant on this laptop.
+
+  fork/deploy             test, build and load the card
+  fork/deploy --dry-run   test and build, then say what loading it would change
+
+1. Type-checks, tests and builds the card in a throwaway Node container, using
+   the Node version in .nvmrc, so the laptop needs no Node of its own. It skips
+   the author's lint: their own code fails its formatting rules, and their
+   build reformats files to pass, which would change files we haven't touched.
+2. Copies dist/custom-sonos-card.js into the homeassistant container at
+   /config/www/custom-cards/, which Home Assistant serves as /local/custom-cards/.
+3. Points the dashboard resource for custom-sonos-card.js at that file, with
+   ?v=<start of the file's SHA-1> so browsers fetch the new build. It updates
+   the one resource that already loads custom-sonos-card.js, wherever it
+   points, and adds one if none does.
+
+Needs docker, and a Home Assistant long-lived access token in
+~/.config/homeassistant/token. HA_URL overrides http://127.0.0.1:8123, and
+HA_TOKEN_FILE the token's file.
+"""
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HA_URL = os.environ.get("HA_URL", "http://127.0.0.1:8123").rstrip("/")
+TOKEN_FILE = os.environ.get("HA_TOKEN_FILE", os.path.expanduser("~/.config/homeassistant/token"))
+CONTAINER = "homeassistant"
+CARD = "custom-sonos-card.js"
+BUILT = os.path.join(REPO, "dist", CARD)
+LIVE = f"/config/www/custom-cards/{CARD}"
+URL_PATH = f"/local/custom-cards/{CARD}"
+
+
+class Failure(Exception):
+    """A problem worth stopping for, reported without a traceback."""
+
+
+# --- Build ----------------------------------------------------------------
+
+def build():
+    with open(os.path.join(REPO, ".nvmrc")) as f:
+        node = f.read().strip()
+    steps = " && ".join([
+        "npm ci --no-audit --no-fund --loglevel=error",
+        "npx tsc --noEmit",
+        "npx vitest run",
+        "npx vite build",
+    ])
+    print(f"Testing and building in node:{node}...", flush=True)
+    result = subprocess.run([
+        "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+        "-v", f"{REPO}:/card", "-w", "/card", f"node:{node}", "sh", "-c", steps,
+    ], check=False)
+    if result.returncode != 0:
+        raise Failure("The tests or the build failed; nothing was loaded into Home Assistant.")
+    with open(BUILT, "rb") as f:
+        return f.read()
+
+
+# --- Home Assistant -------------------------------------------------------
+
+def token():
+    try:
+        with open(TOKEN_FILE) as f:
+            value = f.read().strip()
+    except OSError as err:
+        raise Failure(f"Can't read the Home Assistant token from {TOKEN_FILE}: {err}")
+    if not value:
+        raise Failure(f"{TOKEN_FILE} is empty.")
+    return value
+
+
+class HA:
+    """A small client for Home Assistant's WebSocket API, in plain Python."""
+
+    def __enter__(self):
+        url = urllib.parse.urlparse(HA_URL)
+        if url.scheme != "http":
+            raise Failure("fork/deploy talks to Home Assistant over plain http; set HA_URL to a local http address.")
+        host, port = url.hostname, url.port or 80
+        try:
+            self.sock = socket.create_connection((host, port), timeout=60)
+        except OSError as err:
+            raise Failure(f"Can't reach Home Assistant at {HA_URL}: {err}")
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            (f"GET /api/websocket HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+             f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise Failure("Home Assistant closed the WebSocket connection while opening it.")
+            self.buf += chunk
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0] + b" ":
+            raise Failure("Home Assistant refused the WebSocket connection.")
+        if self._recv().get("type") != "auth_required":
+            raise Failure("Unexpected greeting from Home Assistant's WebSocket API.")
+        self._send({"type": "auth", "access_token": token()})
+        if self._recv().get("type") != "auth_ok":
+            raise Failure(f"Home Assistant refused the token in {TOKEN_FILE}.")
+        self.next_id = 0
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._frame(0x8, b"")
+        finally:
+            self.sock.close()
+
+    def call(self, **message):
+        """Send one command and return its result, or raise Failure."""
+        self.next_id += 1
+        self._send({"id": self.next_id, **message})
+        while True:
+            reply = self._recv()
+            if reply.get("id") == self.next_id and reply.get("type") == "result":
+                if not reply.get("success"):
+                    error = reply.get("error", {})
+                    raise Failure(f"Home Assistant: {error.get('code')}: {error.get('message')}")
+                return reply.get("result")
+
+    def _frame(self, opcode, payload):
+        header = bytearray([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        header += mask
+        self.sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def _send(self, obj):
+        self._frame(0x1, json.dumps(obj).encode())
+
+    def _exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise Failure("Home Assistant closed the WebSocket connection.")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def _recv(self):
+        message = b""
+        while True:
+            b1, b2 = self._exact(2)
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._exact(8))[0]
+            mask = self._exact(4) if b2 & 0x80 else None
+            data = self._exact(n)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            opcode = b1 & 0x0F
+            if opcode == 0x9:
+                self._frame(0xA, data)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x8:
+                raise Failure("Home Assistant closed the WebSocket connection.")
+            message += data
+            if b1 & 0x80:
+                return json.loads(message)
+
+
+# --- Docker ---------------------------------------------------------------
+
+def docker(*args, data=None):
+    try:
+        return subprocess.run(["docker", *args], input=data, capture_output=True, check=False)
+    except FileNotFoundError:
+        raise Failure("docker isn't installed or isn't on PATH.")
+
+
+def container_read(path):
+    """A file's bytes from the Home Assistant container, or None if missing."""
+    result = docker("exec", CONTAINER, "cat", path)
+    return result.stdout if result.returncode == 0 else None
+
+
+def container_write(path, data):
+    result = docker("exec", CONTAINER, "mkdir", "-p", os.path.dirname(path))
+    if result.returncode == 0:
+        result = docker("exec", "-i", CONTAINER, "tee", path, data=data)
+    if result.returncode != 0:
+        raise Failure(f"Couldn't write {path} in the {CONTAINER} container: {result.stderr.decode().strip()}")
+
+
+# --- Deploy ---------------------------------------------------------------
+
+def deploy(dry_run):
+    data = build()
+    url = f"{URL_PATH}?v={hashlib.sha1(data).hexdigest()[:8]}"
+    would = "would " if dry_run else ""
+
+    if container_read(LIVE) == data:
+        print(f"{LIVE} is already this build.")
+    else:
+        print(f"{would}copy the build to {CONTAINER}:{LIVE}")
+        if not dry_run:
+            container_write(LIVE, data)
+            try:
+                with urllib.request.urlopen(HA_URL + URL_PATH, timeout=60) as resp:
+                    served = resp.read()
+            except urllib.error.URLError as err:
+                raise Failure(f"Couldn't fetch {HA_URL}{URL_PATH} to check it: {err}")
+            if served != data:
+                raise Failure(f"Home Assistant serves a different file at {URL_PATH} than the build.")
+
+    with HA() as ha:
+        resources = ha.call(type="lovelace/resources")
+        mine = [r for r in resources if r["url"].split("?")[0].endswith(f"/{CARD}")]
+        if len(mine) > 1:
+            urls = "\n  ".join(r["url"] for r in mine)
+            raise Failure(f"More than one dashboard resource loads {CARD}; remove all but one first:\n  {urls}\n"
+                          "If the Sonos Card was reinstalled from Marketplace, uninstall it there.")
+        if not mine:
+            print(f"{would}add the dashboard resource {url}")
+            if not dry_run:
+                ha.call(type="lovelace/resources/create", res_type="module", url=url)
+        elif mine[0]["url"] != url:
+            print(f"{would}point the dashboard resource at {url} (was {mine[0]['url']})")
+            if not dry_run:
+                ha.call(type="lovelace/resources/update", resource_id=mine[0]["id"], res_type="module", url=url)
+        else:
+            print(f"The dashboard resource already loads {url}.")
+
+    if not dry_run:
+        print("Done. Refresh the dashboard to load the new build.")
+
+
+def main(argv):
+    args = argv[1:]
+    if args not in ([], ["--dry-run"]):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        deploy(dry_run=args == ["--dry-run"])
+    except Failure as err:
+        print(f"fork/deploy: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
